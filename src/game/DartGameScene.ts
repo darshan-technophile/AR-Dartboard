@@ -5,11 +5,7 @@ import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
 import {DartAudio} from '../audio/DartAudio.ts';
 import {BOARD_RADII, DartboardModel} from '../models/DartboardModel.ts';
 import {DART_PALETTES, DartModel} from '../models/DartModel.ts';
-import {
-  AimSettings,
-  GamePhase,
-  SurfacePlacementPose,
-} from '../types.ts';
+import {AimSettings, GamePhase, SurfacePlacementPose} from '../types.ts';
 import {
   checkBoardPlaneCrossing,
   computeLaunchVelocity,
@@ -36,21 +32,29 @@ interface ActiveDart {
 
 const ARC_SAMPLE_COUNT = 28;
 const MAX_ACTIVE_FLIGHT_SECONDS = 3.5;
+const MIN_CHARGE_POWER = 0.4;
+const MAX_CHARGE_POWER = 1.0;
+const DEFAULT_QUICK_TAP_POWER = 0.78;
+const DEFAULT_PITCH_DEG = 4.5;
 
 const _forwardZ = new THREE.Vector3(0, 0, 1);
 const _camPos = new THREE.Vector3();
 const _camDir = new THREE.Vector3();
 const _camRight = new THREE.Vector3();
+const _camUp = new THREE.Vector3();
 const _worldUp = new THREE.Vector3(0, 1, 0);
 const _invBoardMat = new THREE.Matrix4();
 const _localHit = new THREE.Vector2();
 const _dummy = new THREE.Object3D();
 const _tempDir = new THREE.Vector3();
 const _tempVel = new THREE.Vector3();
+const _throwOrigin = new THREE.Vector3();
 
 /**
- * Main XR Blocks application script managing surface placement,
- * ballistic aiming, 3D dart flight & impact physics, audio, haptics, and spatial UI.
+ * Main XR Blocks application script:
+ * - Placement phase shows the placement menu and projects a live board preview onto surfaces.
+ * - Playing phase hides the extra menu and supports single-hand press-and-hold charging,
+ *   release-to-launch, and live aiming by physically moving the device or hand/controller.
  */
 export class DartGameScene extends xb.Script {
   static dependencies = {
@@ -69,10 +73,10 @@ export class DartGameScene extends xb.Script {
   private hud!: DartHUD;
 
   private phase: GamePhase = 'placing';
-  private aimSettings: AimSettings = {
-    pitchDeg: 5,
+  private readonly aimSettings: AimSettings = {
+    pitchDeg: DEFAULT_PITCH_DEG,
     yawDeg: 0,
-    power: 0.78,
+    power: DEFAULT_QUICK_TAP_POWER,
     showArc: true,
   };
 
@@ -85,22 +89,31 @@ export class DartGameScene extends xb.Script {
   };
   private hasPlacementPose = false;
 
-  // Aiming & charging state
+  // Aiming & single-hand charging state
   private readonly aimRay = new THREE.Ray();
   private readonly lastAimOrigin = new THREE.Vector3(0, 1.45, 0);
   private readonly lastAimDir = new THREE.Vector3(0, 0, -1);
-  private hasLockedBoardAim = false;
   private isCharging = false;
   private chargeStartMs = 0;
   private lastChargePulseMs = 0;
   private chargeController?: xb.Controller;
-  private chargedPower = this.aimSettings.power;
+  private chargeSourceType?: xb.InteractionSourceType;
+  private chargedPower = DEFAULT_QUICK_TAP_POWER;
+  private chargeProgress = 0;
 
-  // Ballistic guide visuals
+  // Ballistic guide & 3D charge gauge visuals
   private arcInstanced!: THREE.InstancedMesh;
   private arcDotGeo!: THREE.SphereGeometry;
   private arcDotMat!: THREE.MeshBasicMaterial;
   private aimImpactRing!: THREE.Mesh<
+    THREE.RingGeometry,
+    THREE.MeshBasicMaterial
+  >;
+  private chargeGaugeBg!: THREE.Mesh<
+    THREE.RingGeometry,
+    THREE.MeshBasicMaterial
+  >;
+  private chargeGaugeFill!: THREE.Mesh<
     THREE.RingGeometry,
     THREE.MeshBasicMaterial
   >;
@@ -150,7 +163,7 @@ export class DartGameScene extends xb.Script {
     this.dartboard.setPreviewMode(true);
     this.add(this.dartboard);
 
-    this.hud = new DartHUD(this.aimSettings, {
+    this.hud = new DartHUD({
       onQuickPlace: () => {
         this.audio.unlock();
         this.lockBoardPlacement();
@@ -158,10 +171,6 @@ export class DartGameScene extends xb.Script {
       onRepositionBoard: () => {
         this.audio.playUiTick();
         this.enterPlacementMode();
-      },
-      onThrowDart: () => {
-        this.audio.unlock();
-        this.launchDart(undefined, this.aimSettings.power);
       },
       onClearRound: () => {
         this.audio.playUiTick();
@@ -184,16 +193,12 @@ export class DartGameScene extends xb.Script {
         if (!this.audio.muted) this.audio.playUiTick();
         return this.audio.muted;
       },
-      onAimChange: (next) => {
-        this.aimSettings = next;
-        this.chargedPower = next.power;
-      },
     });
 
     // Attach Scoreboard Marquee directly above the dartboard face
     this.hud.scoreboardCard.position.set(
       0,
-      BOARD_RADII.surroundOuter + 0.16,
+      BOARD_RADII.surroundOuter + 0.17,
       BOARD_RADII.faceZ + 0.01
     );
     this.dartboard.boardAssembly.add(this.hud.scoreboardCard);
@@ -215,7 +220,6 @@ export class DartGameScene extends xb.Script {
   }
 
   private setupLightingAndEnvironment(): void {
-    // Procedural studio environment map so metals and wires reflect realistically
     const renderer = xb.core.renderer;
     if (renderer && 'compile' in renderer && !xb.isWebGPURenderer(renderer)) {
       try {
@@ -247,7 +251,7 @@ export class DartGameScene extends xb.Script {
   }
 
   private buildAimGuideVisuals(): void {
-    this.arcDotGeo = new THREE.SphereGeometry(0.0055, 10, 10);
+    this.arcDotGeo = new THREE.SphereGeometry(0.005, 10, 10);
     this.arcDotMat = new THREE.MeshBasicMaterial({
       color: 0x38bdf8,
       transparent: true,
@@ -264,7 +268,7 @@ export class DartGameScene extends xb.Script {
     this.arcInstanced.visible = false;
     this.add(this.arcInstanced);
 
-    const ringGeo = new THREE.RingGeometry(0.009, 0.017, 24);
+    const ringGeo = new THREE.RingGeometry(0.009, 0.017, 28);
     const ringMat = new THREE.MeshBasicMaterial({
       color: 0xfde047,
       transparent: true,
@@ -276,20 +280,46 @@ export class DartGameScene extends xb.Script {
     this.aimImpactRing.xb = {pointerEvents: 'none'};
     this.aimImpactRing.visible = false;
     this.add(this.aimImpactRing);
+
+    // 3D radial charge gauge displayed near the ready dart while holding to charge
+    const bgGeo = new THREE.RingGeometry(0.024, 0.031, 32);
+    const bgMat = new THREE.MeshBasicMaterial({
+      color: 0x0f172a,
+      transparent: true,
+      opacity: 0.65,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.chargeGaugeBg = new THREE.Mesh(bgGeo, bgMat);
+    this.chargeGaugeBg.xb = {pointerEvents: 'none'};
+    this.chargeGaugeBg.visible = false;
+    this.add(this.chargeGaugeBg);
+
+    const fillGeo = new THREE.RingGeometry(0.025, 0.03, 32);
+    const fillMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.95,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.chargeGaugeFill = new THREE.Mesh(fillGeo, fillMat);
+    this.chargeGaugeFill.xb = {pointerEvents: 'none'};
+    this.chargeGaugeFill.visible = false;
+    this.add(this.chargeGaugeFill);
   }
 
   private buildReadyDart(): void {
     this.readyDart = new DartModel(DART_PALETTES[0]);
-    this.readyDart.scale.setScalar(1.0);
     this.readyDart.visible = false;
     this.add(this.readyDart);
   }
 
   private handleKeyDown(e: KeyboardEvent): void {
-    if (e.code === 'Space' && this.phase === 'playing') {
+    if (e.code === 'Space' && this.phase === 'playing' && !e.repeat) {
       e.preventDefault();
       this.audio.unlock();
-      this.launchDart(undefined, this.aimSettings.power);
+      this.launchDart(undefined, DEFAULT_QUICK_TAP_POWER);
     } else if (e.code === 'KeyR' && this.phase === 'playing') {
       this.enterPlacementMode();
     } else if (e.code === 'KeyC' && this.phase === 'playing') {
@@ -302,15 +332,18 @@ export class DartGameScene extends xb.Script {
   private enterPlacementMode(): void {
     this.phase = 'placing';
     this.isCharging = false;
-    this.hasLockedBoardAim = false;
+    this.chargeProgress = 0;
+    this.chargeController = undefined;
+    this.chargeSourceType = undefined;
     this.clearStuckDarts();
     this.clearFlyingDarts();
     this.dartboard.setPreviewMode(true);
     this.arcInstanced.visible = false;
     this.aimImpactRing.visible = false;
+    this.chargeGaugeBg.visible = false;
+    this.chargeGaugeFill.visible = false;
     this.readyDart.visible = false;
     this.hud.setPhase('placing');
-    this.hud.setChargeProgress(0);
   }
 
   private lockBoardPlacement(controller?: xb.Controller): void {
@@ -326,7 +359,6 @@ export class DartGameScene extends xb.Script {
     this.dartboard.setPreviewMode(false);
 
     this.phase = 'playing';
-    this.hasLockedBoardAim = false;
     this.scoreManager.resetMatch();
     this.hud.setPhase('playing');
     this.hud.syncScoreboard(this.scoreManager);
@@ -337,7 +369,12 @@ export class DartGameScene extends xb.Script {
     this.audio.unlock();
     const target = event.target ?? event.surface;
     if (this.hud.isUITarget(target)) return;
-    if (this.user.isManipulating(this.hud.controlCard)) return;
+    if (
+      this.hud.controlCard.visible &&
+      this.user.isManipulating(this.hud.controlCard)
+    ) {
+      return;
+    }
 
     if (this.phase === 'placing') {
       if (event.surface === this.depth.depthMesh && event.intersection) {
@@ -352,12 +389,14 @@ export class DartGameScene extends xb.Script {
       return;
     }
 
-    // Playing phase: start charging throw
+    // Playing phase: single-hand press & hold to charge
     this.isCharging = true;
     this.chargeStartMs = performance.now();
     this.lastChargePulseMs = this.chargeStartMs;
     this.chargeController = event.source.controller;
-    this.chargedPower = this.aimSettings.power;
+    this.chargeSourceType = event.source.type;
+    this.chargedPower = MIN_CHARGE_POWER;
+    this.chargeProgress = 0;
   }
 
   onSelectEnd(event: xb.SelectEndEvent): void {
@@ -381,14 +420,17 @@ export class DartGameScene extends xb.Script {
     if (this.isCharging) {
       const heldMs = performance.now() - this.chargeStartMs;
       const powerToUse =
-        heldMs < 180 ? this.aimSettings.power : this.chargedPower;
+        heldMs < 140 ? DEFAULT_QUICK_TAP_POWER : this.chargedPower;
       this.isCharging = false;
-      this.hud.setChargeProgress(0);
+      this.chargeProgress = 0;
+      this.chargeGaugeBg.visible = false;
+      this.chargeGaugeFill.visible = false;
 
       if (event.completed || event.reason === 'released-outside') {
         this.launchDart(event.source.controller, powerToUse);
       }
       this.chargeController = undefined;
+      this.chargeSourceType = undefined;
     }
   }
 
@@ -407,7 +449,7 @@ export class DartGameScene extends xb.Script {
       return;
     }
 
-    this.updateAimAndCharge(dt);
+    this.updateAimAndCharge();
     this.updateFlyingDarts(dt);
   }
 
@@ -432,77 +474,163 @@ export class DartGameScene extends xb.Script {
     this.dartboard.setMountStyle(this.previewPose.isHorizontalSurface);
   }
 
-  private updateAimAndCharge(_dt: number): void {
-    // Update charge progress when player holds trigger/pinch/mouse
-    if (this.isCharging) {
-      const now = performance.now();
-      const heldSec = (now - this.chargeStartMs) / 1000;
-      if (heldSec >= 0.16) {
-        // Oscillate smoothly between 0.45 and 1.0 after 160ms hold
-        const cycle = (heldSec - 0.16) * 1.15;
-        const wave = 0.5 - 0.5 * Math.cos(cycle * Math.PI);
-        this.chargedPower = THREE.MathUtils.lerp(0.42, 1.0, wave);
-        const norm = (this.chargedPower - 0.35) / 0.65;
-        this.hud.setChargeProgress(norm);
-
-        if (now - this.lastChargePulseMs > 125) {
-          this.lastChargePulseMs = now;
-          this.audio.playChargePulse(norm, this.chargeController);
-        }
-      }
+  private isTouchOrScreenDevice(): boolean {
+    const targetRayMode = this.chargeController?.inputSource?.targetRayMode;
+    if (
+      targetRayMode === 'screen' ||
+      targetRayMode === 'transient-pointer' ||
+      this.chargeSourceType === 'gaze'
+    ) {
+      return true;
     }
+    return (
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(pointer: coarse)')?.matches === true
+    );
+  }
 
-    // Read current aiming ray when not hovering over UI controls
-    const pointingUI = this.user.isPointingAt(this.hud.controlCard);
-    if (!pointingUI || !this.hasLockedBoardAim) {
-      const primaryControllerIdx = this.getActiveControllerIndex();
-      this.user.getRay(primaryControllerIdx, this.aimRay);
+  private resolveDeviceAndHandAim(): void {
+    this.camera.getWorldPosition(_camPos);
+    this.camera.getWorldDirection(_camDir);
+    _camRight.crossVectors(_camDir, _worldUp);
+    if (_camRight.lengthSq() < 1e-5) {
+      _camRight.set(1, 0, 0);
+    } else {
+      _camRight.normalize();
+    }
+    _camUp.crossVectors(_camRight, _camDir).normalize();
 
+    const activeIdx = this.getActiveControllerIndex();
+    const targetRayMode = this.chargeController?.inputSource?.targetRayMode;
+    const isHandheldScreen =
+      targetRayMode === 'screen' || targetRayMode === 'transient-pointer';
+    const is6DoFController =
+      !isHandheldScreen &&
+      (this.chargeSourceType === 'hand-ray' ||
+        this.chargeSourceType === 'controller-ray' ||
+        this.chargeSourceType === 'direct-touch');
+
+    if (is6DoFController) {
+      this.user.getRay(activeIdx, this.aimRay);
       if (this.aimRay.direction.lengthSq() > 0.1) {
         this.lastAimOrigin.copy(this.aimRay.origin);
         this.lastAimDir.copy(this.aimRay.direction).normalize();
-        this.hasLockedBoardAim = true;
+        return;
       }
     }
 
-    // Offset launch origin slightly below eye/ray line so the throw arc is visible
-    this.camera.getWorldPosition(_camPos);
-    this.camera.getWorldDirection(_camDir);
-    _camRight.crossVectors(_camDir, _worldUp).normalize();
-
-    const throwOrigin = this.lastAimOrigin.clone();
-    if (throwOrigin.distanceToSquared(_camPos) < 0.04) {
-      // Desktop / mobile screen-center ray: drop origin slightly to right-hand throw height
-      throwOrigin.addScaledVector(_worldUp, -0.09);
-      throwOrigin.addScaledVector(_camRight, 0.08);
-    } else {
-      throwOrigin.addScaledVector(_worldUp, -0.02);
+    if (this.isTouchOrScreenDevice() || xb.core.renderer?.xr?.isPresenting) {
+      // Single-hand handheld / head-mounted center-pose steering:
+      // physically moving/tilting the phone or head steers the aim direction live!
+      this.lastAimOrigin.copy(_camPos);
+      this.lastAimDir.copy(_camDir).normalize();
+      return;
     }
 
-    const effectiveSettings: AimSettings = {
-      ...this.aimSettings,
-      power: this.isCharging ? this.chargedPower : this.aimSettings.power,
-    };
+    // Desktop simulator: ray follows mouse & camera orientation together
+    this.user.getRay(activeIdx, this.aimRay);
+    if (this.aimRay.direction.lengthSq() > 0.1) {
+      this.lastAimOrigin.copy(this.aimRay.origin);
+      this.lastAimDir.copy(this.aimRay.direction).normalize();
+    } else {
+      this.lastAimOrigin.copy(_camPos);
+      this.lastAimDir.copy(_camDir).normalize();
+    }
+  }
 
-    // Position the ready-to-throw dart right at the throw origin oriented along launch vector
+  private updateAimAndCharge(): void {
+    this.resolveDeviceAndHandAim();
+
+    // Update press-and-hold charge progress
+    if (this.isCharging) {
+      const now = performance.now();
+      const heldSec = (now - this.chargeStartMs) / 1000;
+      if (heldSec < 0.14) {
+        this.chargeProgress = 0.35;
+        this.chargedPower = THREE.MathUtils.lerp(
+          MIN_CHARGE_POWER,
+          MAX_CHARGE_POWER,
+          this.chargeProgress
+        );
+      } else {
+        const chargeTime = heldSec - 0.14;
+        // Ramp 0 -> 1 over 1.0s, then gently oscillate 0.45 <-> 1.0 for sweet-spot timing
+        if (chargeTime <= 1.0) {
+          this.chargeProgress = chargeTime;
+        } else {
+          const extra = chargeTime - 1.0;
+          this.chargeProgress = 0.725 + 0.275 * Math.cos(extra * Math.PI * 1.4);
+        }
+        this.chargedPower = THREE.MathUtils.lerp(
+          MIN_CHARGE_POWER,
+          MAX_CHARGE_POWER,
+          this.chargeProgress
+        );
+
+        if (now - this.lastChargePulseMs > 110) {
+          this.lastChargePulseMs = now;
+          this.audio.playChargePulse(this.chargeProgress, this.chargeController);
+        }
+      }
+    } else {
+      this.chargeProgress = 0;
+      this.chargedPower = DEFAULT_QUICK_TAP_POWER;
+    }
+
+    // Position throw origin comfortably in lower-right hand pose (pulls back while charging)
+    const pullback = this.isCharging ? this.chargeProgress * 0.08 : 0;
+    _throwOrigin.copy(this.lastAimOrigin);
+    if (_throwOrigin.distanceToSquared(_camPos) < 0.04) {
+      _throwOrigin
+        .addScaledVector(_camDir, 0.32 - pullback)
+        .addScaledVector(_camUp, -0.1)
+        .addScaledVector(_camRight, 0.05);
+    } else {
+      _throwOrigin
+        .addScaledVector(this.lastAimDir, -pullback)
+        .addScaledVector(_worldUp, -0.02);
+    }
+
+    const effectivePower = this.isCharging
+      ? this.chargedPower
+      : DEFAULT_QUICK_TAP_POWER;
+    this.aimSettings.power = effectivePower;
+
+    // Ready dart tracks live aim vector & pulls back during charge
     this.readyDart.visible = true;
-    this.readyDart.position.copy(throwOrigin);
-    computeLaunchVelocity(this.lastAimDir, effectiveSettings, _tempVel);
+    this.readyDart.position.copy(_throwOrigin);
+    computeLaunchVelocity(this.lastAimDir, this.aimSettings, _tempVel);
     if (_tempVel.lengthSq() > 1e-4) {
       _tempDir.copy(_tempVel).normalize();
       this.readyDart.quaternion.setFromUnitVectors(_forwardZ, _tempDir);
     }
 
-    if (!this.aimSettings.showArc) {
-      this.arcInstanced.visible = false;
-      this.aimImpactRing.visible = false;
-      return;
+    // Show 3D charge gauge ring around the ready dart while charging
+    if (this.isCharging) {
+      this.chargeGaugeBg.visible = true;
+      this.chargeGaugeFill.visible = true;
+      this.chargeGaugeBg.position.copy(_throwOrigin).addScaledVector(_camDir, 0.05);
+      this.chargeGaugeBg.quaternion.copy(this.camera.quaternion);
+      this.chargeGaugeFill.position.copy(this.chargeGaugeBg.position);
+      this.chargeGaugeFill.quaternion.copy(this.camera.quaternion);
+      this.chargeGaugeFill.scale.setScalar(0.35 + this.chargeProgress * 0.85);
+      const gaugeColor =
+        this.chargeProgress > 0.82
+          ? 0xf59e0b
+          : this.chargeProgress > 0.48
+            ? 0x10b981
+            : 0x38bdf8;
+      this.chargeGaugeFill.material.color.setHex(gaugeColor);
+    } else {
+      this.chargeGaugeBg.visible = false;
+      this.chargeGaugeFill.visible = false;
     }
 
+    // Predict ballistic trajectory
     predictTrajectory(
-      throwOrigin,
+      _throwOrigin,
       this.lastAimDir,
-      effectiveSettings,
+      this.aimSettings,
       this.dartboard.boardAssembly,
       true,
       this.trajectoryPoints,
@@ -512,6 +640,15 @@ export class DartGameScene extends xb.Script {
     const count = this.trajectoryPrediction.pointCount;
     this.arcInstanced.visible = count > 1;
     this.arcInstanced.count = count;
+    this.arcDotMat.color.setHex(
+      this.isCharging
+        ? this.chargeProgress > 0.82
+          ? 0xf59e0b
+          : this.chargeProgress > 0.48
+            ? 0x10b981
+            : 0x38bdf8
+        : 0x38bdf8
+    );
 
     for (let i = 0; i < count; i++) {
       _dummy.position.copy(this.trajectoryPoints[i]);
@@ -528,6 +665,13 @@ export class DartGameScene extends xb.Script {
         this.trajectoryPrediction.hitWorldPoint
       );
       this.aimImpactRing.quaternion.copy(this.dartboard.quaternion);
+      const ringScale = this.isCharging
+        ? 1.35 - this.chargeProgress * 0.45
+        : 1.0;
+      this.aimImpactRing.scale.setScalar(ringScale);
+      this.aimImpactRing.material.color.setHex(
+        this.isCharging ? 0xf59e0b : 0xfde047
+      );
     } else {
       this.aimImpactRing.visible = false;
     }
@@ -547,7 +691,6 @@ export class DartGameScene extends xb.Script {
   ): void {
     if (this.phase !== 'playing') return;
 
-    // Auto-clear previous round's darts if round or match just completed
     if (
       this.scoreManager.matchComplete ||
       this.scoreManager.roundHits.length >= 3
@@ -567,7 +710,7 @@ export class DartGameScene extends xb.Script {
     const origin = this.readyDart.position.clone();
     const launchSettings: AimSettings = {
       ...this.aimSettings,
-      power: powerOverride ?? this.aimSettings.power,
+      power: powerOverride ?? DEFAULT_QUICK_TAP_POWER,
     };
 
     const velocity = new THREE.Vector3();
@@ -611,7 +754,6 @@ export class DartGameScene extends xb.Script {
         active.model.rotateZ(active.rollAngle);
       }
 
-      // Check dartboard face intersection
       if (
         checkBoardPlaneCrossing(
           active.prevPosition,
@@ -628,7 +770,6 @@ export class DartGameScene extends xb.Script {
         }
       }
 
-      // Remove if missed & dropped below floor or timed out
       if (
         active.position.y < -0.5 ||
         active.flightTime > MAX_ACTIVE_FLIGHT_SECONDS
@@ -644,7 +785,6 @@ export class DartGameScene extends xb.Script {
     localX: number,
     localY: number
   ): void {
-    // Subtle anti-stacking nudge if landing almost identically on an existing dart
     let hitX = localX;
     let hitY = localY;
     for (const existing of this.stuckDarts) {
@@ -661,18 +801,15 @@ export class DartGameScene extends xb.Script {
     const score = this.dartboard.scoreLocalHit(hitX, hitY);
     const outcome = this.scoreManager.recordHit(score);
 
-    // Reparent dart cleanly into boardAssembly local space at embedded depth
     active.model.removeFromParent();
     this.dartboard.dartsContainer.add(active.model);
     active.model.position.set(hitX, hitY, BOARD_RADII.faceZ - 0.003);
 
-    // Preserve realistic slight entry angle relative to board face
     _tempDir
       .copy(active.velocity)
       .normalize()
       .transformDirection(_invBoardMat)
       .normalize();
-    // Point needle into board (-Z in boardAssembly space) with slight incoming angle
     const entryDir = new THREE.Vector3(
       _tempDir.x * 0.35,
       _tempDir.y * 0.35,
@@ -682,7 +819,6 @@ export class DartGameScene extends xb.Script {
     active.model.startImpactWobble();
     this.stuckDarts.push(active.model);
 
-    // Visual impact pulse color
     const pulseColor =
       score.zone === 'inner-bull'
         ? 0xfef08a
@@ -697,7 +833,10 @@ export class DartGameScene extends xb.Script {
 
     if (outcome.busted) {
       this.audio.playBust();
-    } else if (outcome.wonGame || (outcome.roundFinished && outcome.roundTotal >= 100)) {
+    } else if (
+      outcome.wonGame ||
+      (outcome.roundFinished && outcome.roundTotal >= 100)
+    ) {
       this.audio.playRoundCelebration();
     }
 
@@ -742,6 +881,10 @@ export class DartGameScene extends xb.Script {
     this.arcDotMat?.dispose();
     this.aimImpactRing?.geometry.dispose();
     this.aimImpactRing?.material.dispose();
+    this.chargeGaugeBg?.geometry.dispose();
+    this.chargeGaugeBg?.material.dispose();
+    this.chargeGaugeFill?.geometry.dispose();
+    this.chargeGaugeFill?.material.dispose();
     this.envTexture?.dispose();
     this.audio.dispose();
   }

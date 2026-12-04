@@ -8,7 +8,7 @@ export class ScoreManager {
   public maxHighScoreRounds = 3;
   public roundStartScore = 0;
   public roundHits: DartScoreResult[] = [];
-  public lastCallout = 'Aim at the board & throw!';
+  public lastCallout = 'Hold to charge, move device to aim, release to throw!';
   public matchComplete = false;
 
   public setMode(mode: GameMode): void {
