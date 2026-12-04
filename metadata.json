@@ -1,0 +1,6 @@
+{
+  "name": "AR Dartboard",
+  "description": "An immersive WebXR & AR dartboard game with surface placement, precision ballistic aiming, detailed 3D models, procedural spatial audio, and haptic feedback.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
